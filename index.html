@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TraceKit - audit an AI agent run</title>
+<meta name="description" content="Paste an agent run trace. TraceKit checks every decision is explained and grounded, every number traces to a tool result, risky steps were approved, and totals the cost and time.">
+<style>
+  :root { --bg:#0e1116; --panel:#161b22; --line:#262d38; --text:#e8ecf3; --muted:#98a2b3; --acc:#4c7dff; --hi:#ff6b6b; --med:#f5a524; --low:#6ea8fe; --ok:#3ddc97; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; line-height:1.5; }
+  .wrap { max-width:1120px; margin:0 auto; padding:28px 20px 60px; }
+  h1 { font-size:28px; margin:0 0 6px; letter-spacing:-0.01em; }
+  .sub { color:var(--muted); margin:0 0 22px; max-width:780px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:18px; align-items:start; }
+  @media (max-width:900px) { .grid { grid-template-columns:1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:18px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.07em; color:var(--muted); margin:0 0 10px; font-weight:500; }
+  label { display:block; font-size:12px; color:var(--muted); margin:12px 0 4px; text-transform:uppercase; letter-spacing:.06em; }
+  label:first-of-type { margin-top:0; }
+  textarea { width:100%; min-height:210px; background:#0b0e13; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:12px; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; resize:vertical; white-space:pre; }
+  .btns { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:8px; padding:9px 14px; font:inherit; font-size:14px; cursor:pointer; }
+  button.ghost { background:transparent; border:1px solid var(--line); color:var(--text); }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px; margin-bottom:12px; }
+  .stat { background:#0b0e13; border:1px solid var(--line); border-radius:8px; padding:10px; }
+  .stat b { display:block; font-size:19px; font-weight:600; }
+  .stat span { color:var(--muted); font-size:12px; }
+  .item { border:1px solid var(--line); border-left:3px solid var(--line); border-radius:8px; padding:9px 12px; margin-bottom:8px; font-size:14px; }
+  .item.high { border-left-color:var(--hi); } .item.medium { border-left-color:var(--med); } .item.low { border-left-color:var(--low); } .item.ok { border-left-color:var(--ok); }
+  .item .t { font-weight:600; } .item .d { color:var(--muted); font-size:13px; margin-top:2px; white-space:pre-wrap; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin-bottom:12px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  pre { background:#0b0e13; border:1px solid var(--line); border-radius:8px; padding:12px; font:12.5px/1.55 ui-monospace,Menlo,Consolas,monospace; overflow:auto; margin:0 0 10px; white-space:pre-wrap; max-height:340px; }
+  .err { color:#ff8a8a; font-size:13px; margin-top:8px; min-height:18px; }
+  .note { color:var(--muted); font-size:12.5px; margin:10px 0 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>TraceKit</h1>
+  <p class="sub">Production agents have to be traceable and defensible. TraceKit reads one run&#x27;s trace (plans, tool calls, decisions, the final answer) and reports what an auditor would ask: is each decision explained, is each number in the answer backed by a tool result, did high-risk steps get approval, did errors get handled, and what did the run cost. Runs in your browser.</p>
+  <div class="grid">
+    <div class="panel">
+      <h2>Input</h2>
+      <div id="inputs"></div>
+      <div class="err" id="err"></div>
+      <div class="btns"><button id="b-run">Audit the run</button><button id="b-sample" class="ghost">Load sample</button><button id="b-clear" class="ghost">Clear</button><button id="b-copy" class="ghost">Copy result</button></div>
+      <p class="note">Rule-based checks on the trace you paste. It does not judge whether the answer is right.</p>
+    </div>
+    <div class="panel"><h2>Result</h2><div id="out"></div></div>
+  </div>
+</div>
+<script>
+// CORE START
+function numbersIn(s) { return (String(s || '').match(/\d[\d,]*\.?\d*/g) || []).map(function (x) { return x.replace(/,/g, '').replace(/\.$/, ''); }); }
+function audit(trace) {
+  var steps = trace.steps || [], findings = [];
+  var add = function (sev, rule, msg, id) { findings.push({ sev: sev, rule: rule, msg: msg, step: id }); };
+  var ids = {}; steps.forEach(function (s) { ids[s.id] = s; });
+  var evidenceText = steps.filter(function (s) { return s.type === 'tool'; }).map(function (s) { return JSON.stringify(s.output || ''); }).join(' ');
+  var evNums = {}; numbersIn(evidenceText).forEach(function (n) { evNums[n] = true; });
+  steps.forEach(function (s, i) {
+    if (s.type === 'decision') {
+      if (!String(s.rationale || '').trim()) add('high', 'Unexplained decision', 'Decision "' + s.id + '" has no rationale.', s.id);
+      var ev = s.evidence || [];
+      if (!ev.length) add('high', 'Ungrounded decision', 'Decision "' + s.id + '" cites no evidence.', s.id);
+      ev.forEach(function (e) { if (!ids[e]) add('medium', 'Broken evidence link', 'Decision "' + s.id + '" cites "' + e + '", which is not in the trace.', s.id); });
+    }
+    if (s.type === 'tool') {
+      if (s.input == null) add('medium', 'Missing tool input', 'Tool call "' + s.id + '" (' + (s.tool || '?') + ') has no recorded input.', s.id);
+      if (s.output == null && !s.error) add('medium', 'Missing tool output', 'Tool call "' + s.id + '" has neither output nor error.', s.id);
+      if (s.error) {
+        var handled = steps.slice(i + 1).some(function (n) { return n.retry_of === s.id || n.handles === s.id; });
+        if (!handled) add('high', 'Unhandled error', 'Tool call "' + s.id + '" failed ("' + s.error + '") and nothing retried or handled it.', s.id);
+      }
+    }
+    if (s.risk === 'high' && !s.approved_by) add('high', 'Unapproved high-risk step', 'Step "' + s.id + '" is high risk and has no approver.', s.id);
+    if (s.type === 'answer') {
+      numbersIn(s.text).filter(function (n) { return n.length > 1 || parseFloat(n) > 9; }).forEach(function (n) {
+        if (!evNums[n]) add('high', 'Number not in evidence', 'The answer says "' + n + '", which appears in no tool result.', s.id);
+      });
+    }
+    if (/[\w.+-]+@[\w-]+\.[\w.]+/.test(JSON.stringify(s.output || '') + (s.text || ''))) add('medium', 'Personal data', 'Step "' + s.id + '" contains an email address.', s.id);
+  });
+  if (!steps.some(function (s) { return s.type === 'answer'; })) add('medium', 'No final answer', 'The trace has no answer step.', null);
+  var ms = 0, cost = 0; steps.forEach(function (s) { ms += s.ms || 0; cost += s.cost || 0; });
+  var weight = { high: 20, medium: 8 };
+  var pts = 0; findings.forEach(function (f) { pts += weight[f.sev] || 0; });
+  return { findings: findings, steps: steps.length, ms: ms, cost: cost, score: Math.max(0, 100 - pts) };
+}
+function run(inputs) {
+  var t; try { t = JSON.parse(inputs[0]); } catch (e) { return { error: 'The trace must be valid JSON: ' + e.message }; }
+  if (!Array.isArray(t.steps)) return { error: 'Expected {"steps": [...]}.' };
+  var a = audit(t);
+  return {
+    stats: [['traceability score', a.score + '/100'], ['steps', a.steps], ['findings', a.findings.length], ['time', (a.ms / 1000).toFixed(1) + ' s'], ['cost', '$' + a.cost.toFixed(3)]],
+    items: a.findings.length ? a.findings.map(function (f) { return { sev: f.sev, title: f.rule, text: f.msg }; }) : [{ sev: 'ok', title: 'Fully traceable', text: 'Every decision is explained and grounded, and every number in the answer is backed by a tool result.' }]
+  };
+}
+var SAMPLE_INPUTS = [JSON.stringify({ run: 'refund-4821', steps: [
+  { id: 's1', type: 'plan', text: 'Look up the order, then decide on a refund.', ms: 400 },
+  { id: 's2', type: 'tool', tool: 'orders.get', input: { id: 4821 }, output: { total: 129.5, status: 'delivered', days_since: 12 }, ms: 900, cost: 0.002 },
+  { id: 's3', type: 'tool', tool: 'policy.get', input: { topic: 'refunds' }, error: 'timeout', ms: 3000 },
+  { id: 's4', type: 'decision', rationale: 'Order is within the 30 day window.', evidence: ['s2'], ms: 300, cost: 0.004 },
+  { id: 's5', type: 'tool', tool: 'payments.refund', input: { id: 4821, amount: 129.5 }, output: { ok: true }, risk: 'high', ms: 1200 },
+  { id: 's6', type: 'answer', text: 'I refunded 129.5 for your order. It will arrive in 5 business days to anna@mail.com.', ms: 500, cost: 0.003 }
+] }, null, 1)];
+
+// CORE END
+
+var LABELS = ["Agent run trace (JSON)"];
+function el(id) { return document.getElementById(id); }
+var lastText = '';
+
+function readInputs() { return LABELS.map(function (_, i) { return el('in' + i).value; }); }
+
+function render() {
+  var out = el('out'); out.innerHTML = ''; el('err').textContent = '';
+  var ins = readInputs();
+  if (!ins.some(function (s) { return s.trim(); })) { out.textContent = 'Paste input or load the sample.'; lastText = ''; return; }
+  var r;
+  try { r = run(ins); } catch (e) { el('err').textContent = 'Could not read the input: ' + e.message; return; }
+  if (r.error) { el('err').textContent = r.error; return; }
+  var parts = [];
+  if (r.stats && r.stats.length) {
+    var s = document.createElement('div'); s.className = 'stats';
+    r.stats.forEach(function (x) { var d = document.createElement('div'); d.className = 'stat'; var b = document.createElement('b'); b.textContent = x[1]; var l = document.createElement('span'); l.textContent = x[0]; d.appendChild(b); d.appendChild(l); s.appendChild(d); parts.push(x[0] + ': ' + x[1]); });
+    out.appendChild(s);
+  }
+  if (r.table) {
+    var t = document.createElement('table'), h = document.createElement('tr');
+    r.table.head.forEach(function (x) { var th = document.createElement('th'); th.textContent = x; h.appendChild(th); });
+    t.appendChild(h);
+    r.table.rows.forEach(function (row) { var tr = document.createElement('tr'); row.forEach(function (c) { var td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }); t.appendChild(tr); });
+    out.appendChild(t);
+  }
+  (r.items || []).forEach(function (it) {
+    var d = document.createElement('div'); d.className = 'item ' + (it.sev || ''); var a = document.createElement('div'); a.className = 't'; a.textContent = it.title; d.appendChild(a);
+    if (it.text) { var b = document.createElement('div'); b.className = 'd'; b.textContent = it.text; d.appendChild(b); }
+    out.appendChild(d); parts.push((it.title || '') + (it.text ? ': ' + it.text : ''));
+  });
+  if (r.pre) { var p = document.createElement('pre'); p.textContent = r.pre; out.appendChild(p); parts.push(r.pre); }
+  lastText = parts.join('\n');
+}
+
+(function init() {
+  var box = el('inputs');
+  LABELS.forEach(function (l, i) {
+    var lab = document.createElement('label'); lab.setAttribute('for', 'in' + i); lab.textContent = l;
+    var ta = document.createElement('textarea'); ta.id = 'in' + i; ta.spellcheck = false; ta.value = SAMPLE_INPUTS[i] || '';
+    ta.addEventListener('input', render);
+    box.appendChild(lab); box.appendChild(ta);
+  });
+  el('b-run').addEventListener('click', render);
+  el('b-sample').addEventListener('click', function () { LABELS.forEach(function (_, i) { el('in' + i).value = SAMPLE_INPUTS[i] || ''; }); render(); });
+  el('b-clear').addEventListener('click', function () { LABELS.forEach(function (_, i) { el('in' + i).value = ''; }); render(); });
+  el('b-copy').addEventListener('click', function () { if (lastText && navigator.clipboard) navigator.clipboard.writeText(lastText); });
+  render();
+})();
+</script>
+</body>
+</html>
